@@ -1,4 +1,4 @@
--- // Bookmarker Menu v1.3.1 for mpv \\ --
+-- // Bookmarker Menu v2.0 for mpv \\ --
 -- See README.md for instructions
 
 -- Maximum number of characters for bookmark name
@@ -17,6 +17,18 @@ local confirmDelete = false
 local rate = 1.5
 -- The filename for the bookmarks file
 local bookmarkerName = "bookmarker.json"
+-- Whether to save bookmarks alongside the video as {filename}.bookmarks.json
+local perFileBookmarks = true
+-- Whether to auto-load per-file bookmarks when a video opens
+local autoLoadBookmarks = true
+-- Whether to show both per-file and global bookmarks together in the menu
+local showBothScopes = true
+-- Whether to prompt for a custom name on every save
+local promptForName = false
+-- Whether to prompt for tags after saving a bookmark
+local promptForTags = false
+-- Fallback search mode when a global bookmark's file is not found: "none", "filename", or "fuzzy"
+local fileSearchMode = "filename"
 
 -- All the "global" variables and utilities; don't touch these
 local utils = require 'mp.utils'
@@ -30,6 +42,10 @@ local active = false
 local mode = "none"
 local bookmarkStore = {}
 local oldSlot = 0
+local fileBookmarks = {}
+local globalBookmarks = {}
+local bookmarkSource = {}
+local currentScope = "both"
 
 -- // Controls \\ --
 
@@ -46,6 +62,9 @@ local bookmarkerControls = {
   r = function() mode="rename" typerStart() end,
   f = function() mode="filepath" typerStart() end,
   m = function() mode="move" moverStart() end,
+  g = function() toggleScope() end,
+  G = function() addBookmarkToGlobal() end,
+  t = function() mode="tags" typerStart() end,
   DEL = function() mode="delete" typerStart() end,
   ENTER = function() jumpToBookmark(currentSlot) end,
   KP_ENTER = function() jumpToBookmark(currentSlot) end
@@ -153,7 +172,7 @@ function typer(s)
       typerText = typerText:sub(1, typerPos) .. typerText:sub(typerPos + 2)
     end
   else
-    if mode == "filepath" or typerText:len() < maxChar then
+    if mode == "filepath" or mode == "tags" or typerText:len() < maxChar then
       typerText = typerText:sub(1, typerPos) .. s .. typerText:sub(typerPos + 1)
       typerPos = typerPos + s:len()
     end
@@ -171,6 +190,8 @@ function typer(s)
     preMessage = styleOn.."{\\b1}Rename an existing bookmark:{\\b0}"..styleOff
   elseif mode == "filepath" then
     preMessage = styleOn.."{\\b1}Change the bookmark's filepath:{\\b0}"..styleOff
+  elseif mode == "tags" then
+    preMessage = styleOn.."{\\b1}Enter tags (comma-separated):{\\b0}"..styleOff
   end
 
   local postMessage = ""
@@ -269,6 +290,20 @@ function getFilepath(filename)
   end
 end
 
+-- Get the filepath for per-file bookmarks: "/path/to/abc.mov.bookmarks.json"
+-- Returns nil for streams/URLs or if no file is playing
+function getPerFileBookmarkPath()
+  local path = mp.get_property("path")
+  if path == nil or path:sub(1,4) == "http" then return nil end
+  return parsePath(path) .. ".bookmarks.json"
+end
+
+-- Check whether the current media is a local file (not a stream/URL)
+function isLocalFile()
+  local path = mp.get_property("path")
+  return path ~= nil and path:sub(1,4) ~= "http"
+end
+
 -- Load a table from a JSON file
 -- Returns nil if the file can't be found
 function loadTable(path)
@@ -344,9 +379,11 @@ end
 -- Jumps a certain amount of slots forward or backwards in the bookmarks list
 -- Keeps in mind if the current mode is to move bookmarks
 function jumpSlot(i)
+  local sourceStore = nil
   if mode == "move" then
     oldSlot = currentSlot
     bookmarkStore = bookmarks[oldSlot]
+    sourceStore = bookmarkSource[oldSlot]
   end
 
   currentSlot = currentSlot + i
@@ -358,7 +395,9 @@ function jumpSlot(i)
 
   if mode == "move" then
     table.remove(bookmarks, oldSlot)
+    table.remove(bookmarkSource, oldSlot)
     table.insert(bookmarks, currentSlot, bookmarkStore)
+    table.insert(bookmarkSource, currentSlot, sourceStore)
   end
 
   displayBookmarks()
@@ -367,9 +406,11 @@ end
 -- Jumps a certain amount of pages forward or backwards in the bookmarks list
 -- Keeps in mind if the current mode is to move bookmarks
 function jumpPage(i)
+  local sourceStore = nil
   if mode == "move" then
     oldSlot = currentSlot
     bookmarkStore = bookmarks[oldSlot]
+    sourceStore = bookmarkSource[oldSlot]
   end
 
   local oldPos = currentSlot - getFirstSlotOnPage(currentPage) + 1
@@ -383,7 +424,9 @@ function jumpPage(i)
 
   if mode == "move" then
     table.remove(bookmarks, oldSlot)
+    table.remove(bookmarkSource, oldSlot)
     table.insert(bookmarks, currentSlot, bookmarkStore)
+    table.insert(bookmarkSource, currentSlot, sourceStore)
   end
 
   displayBookmarks()
@@ -421,13 +464,10 @@ function parsePath(path)
   return path
 end
 
--- Loads all the bookmarks in the global table and sets the current page and total number of pages
--- Also checks for older versions of bookmarks and "updates" them
--- Also checks for bookmarks made by "mpv-bookmarker" and converts them
--- Also removes anything it doesn't recognize as a bookmark
-function loadBookmarks()
-  bookmarks = loadTable(getFilepath(bookmarkerName))
-  if bookmarks == nil then bookmarks = {} end
+-- Migrates a list of bookmarks to version 3
+-- Returns the migrated list and whether any changes were made
+function migrateBookmarks(bmarks)
+  if bmarks == nil then return {}, false end
 
   local doSave = false
   local doEject = false
@@ -435,17 +475,22 @@ function loadBookmarks()
   local ejects = {}
   local newmarks = {}
 
-  for key, bookmark in pairs(bookmarks) do
+  for key, bookmark in pairs(bmarks) do
     if type(key) == "number" then
       if bookmark.version == nil or bookmark.version == 1 then
         if bookmark.name ~= nil and bookmark.path ~= nil and bookmark.pos ~= nil then
           bookmark.path = parsePath(bookmark.path)
-          bookmark.version = 2
+          bookmark.tags = bookmark.tags or {}
+          bookmark.version = 3
           doSave = true
         else
           table.insert(ejects, key)
           doEject = true
         end
+      elseif bookmark.version == 2 then
+        bookmark.tags = bookmark.tags or {}
+        bookmark.version = 3
+        doSave = true
       end
     else
       if bookmark.filename ~= nil and bookmark.pos ~= nil and bookmark.filepath ~= nil then
@@ -453,7 +498,8 @@ function loadBookmarks()
           name = trimName(""..bookmark.filename.." @ "..parseTime(bookmark.pos)),
           pos = bookmark.pos,
           path = parsePath(bookmark.filepath),
-          version = 2
+          tags = {},
+          version = 3
         }
         table.insert(newmarks, newmark)
       end
@@ -463,20 +509,180 @@ function loadBookmarks()
   end
 
   if doEject then
-    for i = #ejects, 1, -1 do table.remove(bookmarks, ejects[i]) end
+    for i = #ejects, 1, -1 do table.remove(bmarks, ejects[i]) end
     doSave = true
   end
 
-  if doReplace then bookmarks = newmarks end
-  if doSave then saveBookmarks() end
+  if doReplace then bmarks = newmarks end
+  return bmarks, doSave
+end
+
+-- Loads bookmarks from per-file and global sources, merges based on currentScope
+function loadBookmarks()
+  local changed = false
+
+  -- Load per-file bookmarks if available
+  fileBookmarks = {}
+  local perFilePath = getPerFileBookmarkPath()
+  if perFileBookmarks and perFilePath then
+    local loaded = loadTable(perFilePath)
+    if loaded then
+      fileBookmarks, changed = migrateBookmarks(loaded)
+      if changed then saveTable(fileBookmarks, perFilePath) end
+    end
+  end
+
+  -- Always load global bookmarks
+  globalBookmarks = {}
+  local globalLoaded = loadTable(getFilepath(bookmarkerName))
+  if globalLoaded then
+    local globalChanged
+    globalBookmarks, globalChanged = migrateBookmarks(globalLoaded)
+    if globalChanged then saveTable(globalBookmarks, getFilepath(bookmarkerName)) end
+  end
+
+  -- Auto-migrate: if per-file bookmarks are empty but global has entries for this file,
+  -- copy them to per-file storage (one-time migration)
+  if perFileBookmarks and perFilePath and #fileBookmarks == 0 and #globalBookmarks > 0 then
+    local currentPath = mp.get_property("path")
+    if currentPath then currentPath = parsePath(currentPath) end
+    if currentPath then
+      for i, bm in ipairs(globalBookmarks) do
+        if bm.path == currentPath then
+          local fileBm = {
+            name = bm.name,
+            pos = bm.pos,
+            tags = bm.tags or {},
+            version = 3
+          }
+          table.insert(fileBookmarks, fileBm)
+        end
+      end
+      if #fileBookmarks > 0 then
+        saveTable(fileBookmarks, perFilePath)
+      end
+    end
+  end
+
+  -- Merge into display table based on scope
+  bookmarks = {}
+  bookmarkSource = {}
+
+  if currentScope == "file" then
+    for i, bm in ipairs(fileBookmarks) do
+      table.insert(bookmarks, bm)
+      table.insert(bookmarkSource, "file")
+    end
+  elseif currentScope == "global" then
+    for i, bm in ipairs(globalBookmarks) do
+      table.insert(bookmarks, bm)
+      table.insert(bookmarkSource, "global")
+    end
+  else -- "both"
+    -- Per-file bookmarks first
+    for i, bm in ipairs(fileBookmarks) do
+      table.insert(bookmarks, bm)
+      table.insert(bookmarkSource, "file")
+    end
+    -- Then global bookmarks, skipping duplicates that match the current file
+    local currentPath = mp.get_property("path")
+    if currentPath then currentPath = parsePath(currentPath) end
+    for i, bm in ipairs(globalBookmarks) do
+      local dominated = false
+      if currentPath and bm.path == currentPath then
+        -- Check if a per-file bookmark already covers this position
+        for j, fbm in ipairs(fileBookmarks) do
+          if math.abs(fbm.pos - bm.pos) < 0.5 then
+            dominated = true
+            break
+          end
+        end
+      end
+      if not dominated then
+        table.insert(bookmarks, bm)
+        table.insert(bookmarkSource, "global")
+      end
+    end
+  end
 
   if #bookmarks > 0 and currentSlot == 0 then currentSlot = 1 end
+  if currentSlot > #bookmarks then currentSlot = #bookmarks end
   calcPages()
 end
 
--- Save the globally loaded bookmarks to the JSON file
+-- Save bookmarks back to their respective files
 function saveBookmarks()
-  saveTable(bookmarks, getFilepath(bookmarkerName))
+  -- Rebuild per-file and global lists from the merged display table
+  local newFileBookmarks = {}
+  local newGlobalBookmarks = {}
+
+  for i, bm in ipairs(bookmarks) do
+    if bookmarkSource[i] == "file" then
+      -- Per-file bookmarks don't need the path field
+      local fileBm = {
+        name = bm.name,
+        pos = bm.pos,
+        tags = bm.tags or {},
+        version = bm.version or 3
+      }
+      table.insert(newFileBookmarks, fileBm)
+    else
+      table.insert(newGlobalBookmarks, bm)
+    end
+  end
+
+  -- Also preserve global bookmarks that aren't currently displayed (different scope)
+  if currentScope == "file" then
+    newGlobalBookmarks = globalBookmarks
+  elseif currentScope == "both" then
+    -- Re-add any global bookmarks that were filtered as duplicates
+    local currentPath = mp.get_property("path")
+    if currentPath then currentPath = parsePath(currentPath) end
+    for i, bm in ipairs(globalBookmarks) do
+      local dominated = false
+      if currentPath and bm.path == currentPath then
+        for j, fbm in ipairs(newFileBookmarks) do
+          if math.abs(fbm.pos - bm.pos) < 0.5 then
+            dominated = true
+            break
+          end
+        end
+      end
+      -- Check if it's already in newGlobalBookmarks
+      local found = false
+      for j, gbm in ipairs(newGlobalBookmarks) do
+        if gbm == bm then found = true break end
+      end
+      if dominated and not found then
+        table.insert(newGlobalBookmarks, bm)
+      end
+    end
+  end
+
+  -- Write per-file bookmarks
+  local perFilePath = getPerFileBookmarkPath()
+  if perFilePath and #newFileBookmarks > 0 then
+    saveTable(newFileBookmarks, perFilePath)
+  end
+  fileBookmarks = newFileBookmarks
+
+  -- Always write global bookmarks
+  saveTable(newGlobalBookmarks, getFilepath(bookmarkerName))
+  globalBookmarks = newGlobalBookmarks
+end
+
+-- Toggle the bookmark scope view: file → global → both
+function toggleScope()
+  if currentScope == "both" then
+    currentScope = "file"
+  elseif currentScope == "file" then
+    currentScope = "global"
+  else
+    currentScope = "both"
+  end
+  currentSlot = 0
+  loadBookmarks()
+  displayBookmarks()
 end
 
 -- Make a bookmark of the current media file, position and name
@@ -489,7 +695,8 @@ function makeBookmark(bname)
       name = parseName(bname),
       pos = mp.get_property_number("time-pos"),
       path = parsePath(mp.get_property("path")),
-      version = 2
+      tags = {},
+      version = 3
     }
     return bookmark
   else
@@ -497,16 +704,24 @@ function makeBookmark(bname)
   end
 end
 
--- Add the current position as a bookmark to the global table and then saves it
--- Returns the slot of the newly added bookmark
--- Returns -1 if there's an error
-function addBookmark(name)
+-- Add the current position as a bookmark and save it
+-- Routes to per-file or global based on settings and media type
+-- Returns the slot of the newly added bookmark, or -1 on error
+function addBookmark(name, forceGlobal)
   local bookmark = makeBookmark(name)
   if bookmark == nil then
     abort(styleOn.."{\\c&H0000FF&}{\\b1}Can't find the media file to create the bookmark for")
     return -1
   end
+
+  -- Determine source: per-file for local files, global for streams or when forced
+  local source = "global"
+  if not forceGlobal and perFileBookmarks and isLocalFile() then
+    source = "file"
+  end
+
   table.insert(bookmarks, bookmark)
+  table.insert(bookmarkSource, source)
 
   if #bookmarks == 1 then currentSlot = 1 end
 
@@ -514,6 +729,11 @@ function addBookmark(name)
   saveBookmarks()
   displayBookmarks()
   return #bookmarks
+end
+
+-- Explicitly add a bookmark to the global/universal store
+function addBookmarkToGlobal()
+  addBookmark(nil, true)
 end
 
 -- Edit a property of a bookmark at the specified slot
@@ -536,11 +756,13 @@ end
 function replaceBookmark(slot)
   if slot == nil then slot = currentSlot end
   if bookmarkExists(slot) then
+    local oldTags = bookmarks[slot]["tags"] or {}
     local bookmark = makeBookmark(bookmarks[slot]["name"])
     if bookmark == nil then
       abort(styleOn.."{\\c&H0000FF&}{\\b1}Can't find the media file to create the bookmark for")
       return -1
     end
+    bookmark.tags = oldTags
     bookmarks[slot] = bookmark
     saveBookmarks()
     if closeAfterReplace then
@@ -573,9 +795,10 @@ function quickLoad()
   end
 end
 
--- Deletes the bookmark in the specified slot from the global table and then saves it
+-- Deletes the bookmark in the specified slot and saves
 function deleteBookmark(slot)
   table.remove(bookmarks, slot)
+  table.remove(bookmarkSource, slot)
   if currentSlot > #bookmarks then currentSlot = #bookmarks end
 
   calcPages()
@@ -583,16 +806,101 @@ function deleteBookmark(slot)
   displayBookmarks()
 end
 
+-- Extract the filename from a full path
+function getFilenameFromPath(path)
+  if path == nil then return nil end
+  return path:match("([^/]+)$")
+end
+
+-- Extract the directory from a full path
+function getDirFromPath(path)
+  if path == nil then return nil end
+  return path:match("(.+)/")
+end
+
+-- Search for a file by exact name in a directory
+-- Returns the full path if found, nil otherwise
+function findFileInDir(filename, dir)
+  if filename == nil or dir == nil then return nil end
+  local files = utils.readdir(dir, "files")
+  if files then
+    for _, f in ipairs(files) do
+      if f == filename then
+        return dir .. "/" .. f
+      end
+    end
+  end
+  return nil
+end
+
+-- Fuzzy search: find a file whose base name contains the target base name as a substring
+-- Returns the full path of the first match, nil otherwise
+function fuzzyFindFile(filename, dir)
+  if filename == nil or dir == nil then return nil end
+  local baseName = filename:match("(.+)%.")
+  if baseName == nil then baseName = filename end
+  local files = utils.readdir(dir, "files")
+  if files then
+    for _, f in ipairs(files) do
+      local fBase = f:match("(.+)%.")
+      if fBase == nil then fBase = f end
+      if fBase:find(baseName, 1, true) or baseName:find(fBase, 1, true) then
+        return dir .. "/" .. f
+      end
+    end
+  end
+  return nil
+end
+
+-- Resolve the file path for a bookmark based on its source
+-- Per-file bookmarks use the current media path; global bookmarks use stored path
+function resolveBookmarkPath(slot)
+  local bookmark = bookmarks[slot]
+  if bookmarkSource[slot] == "file" then
+    -- Per-file bookmark: the associated video is the one whose bookmark file we loaded from
+    local perFilePath = getPerFileBookmarkPath()
+    if perFilePath then
+      -- Strip ".bookmarks.json" to get the video path
+      return perFilePath:sub(1, perFilePath:len() - 15)
+    end
+    -- Fallback: use stored path if present
+    return bookmark["path"]
+  else
+    return bookmark["path"]
+  end
+end
+
 -- Jump to the specified bookmark
 -- This means loading it, reading it, and jumping to the file + position in the bookmark
 function jumpToBookmark(slot)
   if bookmarkExists(slot) then
     local bookmark = bookmarks[slot]
-    if string.sub(bookmark["path"], 1, 4) == "http" or fileExists(bookmark["path"]) then
-      if parsePath(mp.get_property("path")) == bookmark["path"] then
+    local path = resolveBookmarkPath(slot)
+    if path == nil then
+      abort(styleOn.."{\\c&H0000FF&}{\\b1}Can't resolve file for bookmark:\n" .. displayName(bookmark["name"]))
+      return
+    end
+    local isStream = string.sub(path, 1, 4) == "http"
+    -- Try to find the file, with search fallback for global bookmarks
+    if not isStream and not fileExists(path) and bookmarkSource[slot] == "global" and fileSearchMode ~= "none" then
+      local filename = getFilenameFromPath(path)
+      local dir = getDirFromPath(path)
+      local found = findFileInDir(filename, dir)
+      if not found and fileSearchMode == "fuzzy" then
+        found = fuzzyFindFile(filename, dir)
+      end
+      if found then
+        path = found
+        bookmark["path"] = found
+        saveBookmarks()
+        mp.osd_message(styleOn.."{\\c&H00FF00&}File found at new location:{\\r}\n"..found, 3)
+      end
+    end
+    if isStream or fileExists(path) then
+      if parsePath(mp.get_property("path")) == path then
         mp.set_property_number("time-pos", bookmark["pos"])
       else
-        mp.commandv("loadfile", parsePath(bookmark["path"]), "replace", "start="..bookmark["pos"])
+        mp.commandv("loadfile", parsePath(path), "replace", "start="..bookmark["pos"])
       end
       if closeAfterLoad then abort(styleOn.."{\\c&H00FF00&}{\\b1}Successfully found file for bookmark:{\\r}\n"..displayName(bookmark["name"])) end
     else
@@ -610,16 +918,28 @@ function displayBookmarks()
   local endSlot = getLastSlotOnPage(currentPage)
 
   -- Prepare the text to display and display it
-  local display = styleOn .. "{\\b1}Bookmarks page " .. currentPage .. "/" .. maxPage .. ":{\\b0}"
+  local scopeLabel = ""
+  if showBothScopes then scopeLabel = " [" .. currentScope .. "]" end
+  local display = styleOn .. "{\\b1}Bookmarks page " .. currentPage .. "/" .. maxPage .. scopeLabel .. ":{\\b0}"
   for i = startSlot, endSlot do
     local btext = displayName(bookmarks[i]["name"])
+    -- Show tags inline in green
+    local tags = bookmarks[i]["tags"]
+    if tags and #tags > 0 then
+      local tagStr = table.concat(tags, ", ")
+      btext = btext .. " {\\c&H00FF00&}[" .. tagStr .. "]{\\r}"
+    end
+    -- Show source indicator for global bookmarks when showing both scopes
+    local srcPrefix = ""
+    if showBothScopes and bookmarkSource[i] == "global" then
+      srcPrefix = "{\\c&H00AAFF&}G {\\r}"
+    end
     local selection = ""
     if i == currentSlot then
       selection = "{\\b1}{\\c&H00FFFF&}>"
       if mode == "move" then btext = "----------------" end
-      btext = btext
     end
-    display = display .. "\n" .. selection .. i .. ": " .. btext .. "{\\r}"
+    display = display .. "\n" .. selection .. srcPrefix .. i .. ": " .. btext .. "{\\r}"
   end
   mp.osd_message(display, rate)
 end
@@ -641,6 +961,13 @@ function typerCommit()
     editBookmark(currentSlot, "name", typerText)
   elseif mode == "filepath" then
     editBookmark(currentSlot, "path", typerText)
+  elseif mode == "tags" then
+    local tags = {}
+    for tag in typerText:gmatch("[^,]+") do
+      tag = tag:match("^%s*(.-)%s*$")
+      if tag ~= "" then table.insert(tags, tag) end
+    end
+    editBookmark(currentSlot, "tags", tags)
   end
   if status >= 0 then typerExit() end
 end
@@ -660,7 +987,7 @@ function typerStart()
     abort(styleOn.."{\\c&H0000FF&}{\\b1}Can't find the media file to create the bookmark for")
     return -1
   end
-  if (mode == "replace" or mode == "rename" or mode == "filepath" or mode == "delete") and not bookmarkExists(currentSlot) then
+  if (mode == "replace" or mode == "rename" or mode == "filepath" or mode == "delete" or mode == "tags") and not bookmarkExists(currentSlot) then
     abort(styleOn.."{\\c&H0000FF&}{\\b1}Can't find the bookmark at slot "..currentSlot)
     return -1
   end
@@ -674,7 +1001,8 @@ function typerStart()
   timer:kill()
   activateTyper()
   if mode == "rename" then typerText = bookmarks[currentSlot]["name"] end
-  if mode == "filepath" then typerText = bookmarks[currentSlot]["path"] end
+  if mode == "filepath" then typerText = bookmarks[currentSlot]["path"] or "" end
+  if mode == "tags" then typerText = table.concat(bookmarks[currentSlot]["tags"] or {}, ", ") end
   typerPos = typerText:len()
   typer("")
 end
@@ -706,3 +1034,11 @@ end
 mp.register_script_message("bookmarker-menu", handler)
 mp.register_script_message("bookmarker-quick-save", quickSave)
 mp.register_script_message("bookmarker-quick-load", quickLoad)
+
+-- Auto-load per-file bookmarks when a video opens
+mp.register_event("file-loaded", function()
+  if autoLoadBookmarks then
+    currentSlot = 0
+    loadBookmarks()
+  end
+end)
