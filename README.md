@@ -1,21 +1,19 @@
-# Bookmarker Menu for mpv v1.3.1
+# Bookmarker Menu for mpv v2.0
 
-A bookmarker menu to manage all your bookmarks in MPV. This script is based on [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script) and has been rewritten to include a bookmarker menu. All of the code has been written from scratch, aside from the general file/JSON management utilities.
+A bookmarker menu to manage all your bookmarks in MPV. This script is based on [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script) and has been rewritten to include a bookmarker menu, per-file portable bookmarks, tagging, and smart file search.
 
 **Notice:** Bookmarks created with [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script) can be loaded by this script and will be automatically converted. However, the bookmarks created with this script are not compatible with those created with [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script).
 
-## New in version 1.3.1
+## New in version 2.0
 
-* `DEL` button now deletes the character after the cursor instead of clearing the whole string
-* Styling added for certain lines
-* Currently selected line is now bold and yellow
-* Typer cursor changed from `;` to a bold and yellow `|`
-
-## Planned features
-
-* Allow custom tags for bookmark styling
-* Undo function
-* Redo function
+* **Per-file bookmarks** -- bookmarks are saved alongside the video as `{filename}.bookmarks.json` (e.g., `movie.mkv.bookmarks.json`). Move the video and its bookmark file together, and bookmarks just work.
+* **Tags** -- add comma-separated tags to any bookmark (`t` key). Tags display inline in green in the menu.
+* **Scope toggle** -- press `g` to cycle between file/global/both views.
+* **Global/universal bookmarks** -- press `G` to save a bookmark to the global store. The global file (`bookmarker.json`) remains for streams/URLs and as a universal collection.
+* **Auto-load** -- per-file bookmarks load automatically when a video opens.
+* **Smart file search** -- if a global bookmark's file has moved, the script searches the original directory by filename (configurable).
+* **Auto-migration** -- existing global bookmarks for a video are automatically copied to per-file storage the first time that video is opened.
+* **Data model v3** -- bookmarks now include a `tags` field. All older bookmarks are migrated automatically.
 
 ## Installation
 
@@ -29,7 +27,26 @@ ctrl+b script_message bookmarker-quick-load
 
 The keys are only a suggestion, and can be changed to something else.
 
-Open `bookmarker-menu.lua` in a text editor, and you can easily change these settings:
+### Scripts folder location
+
+* **Linux/macOS:** `~/.config/mpv/scripts/`
+* **Windows:** `%APPDATA%/mpv/scripts/`
+
+### Lua version
+
+mpv ships with built-in LuaJIT (Lua 5.1 compatible). No separate Lua installation is needed.
+
+### Debian / Ubuntu
+
+```bash
+sudo apt install mpv
+mkdir -p ~/.config/mpv/scripts
+cp bookmarker-menu.lua ~/.config/mpv/scripts/
+```
+
+## Settings
+
+Open `bookmarker-menu.lua` in a text editor to change these settings:
 
 ```lua
 -- Maximum number of characters for bookmark name
@@ -40,76 +57,148 @@ local bookmarksPerPage = 10
 local closeAfterLoad = true
 -- Whether to close the Bookmarker menu after replacing a bookmark
 local closeAfterReplace = true
--- Whether to ask for confirmation to replace a bookmark (Uses the Typer for confirmation)
+-- Whether to ask for confirmation to replace a bookmark
 local confirmReplace = false
--- Whether to ask for confirmation to delete a bookmark (Uses the Typer for confirmation)
+-- Whether to ask for confirmation to delete a bookmark
 local confirmDelete = false
--- The rate (in seconds) at which the bookmarker needs to refresh its interface; lower is more frequent
+-- The rate (in seconds) at which the bookmarker refreshes its interface
 local rate = 1.5
--- The filename for the bookmarks file
+-- The filename for the global bookmarks file
 local bookmarkerName = "bookmarker.json"
+-- Whether to save bookmarks alongside the video as {filename}.bookmarks.json
+local perFileBookmarks = true
+-- Whether to auto-load per-file bookmarks when a video opens
+local autoLoadBookmarks = true
+-- Whether to show both per-file and global bookmarks together in the menu
+local showBothScopes = true
+-- Whether to prompt for a custom name on every save
+local promptForName = false
+-- Whether to prompt for tags after saving a bookmark
+local promptForTags = false
+-- Fallback search mode when a global bookmark's file is not found: "none", "filename", or "fuzzy"
+local fileSearchMode = "filename"
 ```
 
-It's recommended not to touch `bookmarkerName` but it's there to be changed in case you already have a file called `bookmarker.json` and don't want that to be overwritten, or to change it to `bookmarks.json` to convert bookmarks created by [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script).
+## Bookmark Storage
+
+### Per-file bookmarks (default)
+
+When `perFileBookmarks = true`, bookmarks are saved alongside the video file:
+
+```
+/path/to/movie.mkv
+/path/to/movie.mkv.bookmarks.json
+```
+
+Per-file bookmark format (no `path` field needed -- the filename is the association):
+
+```json
+[
+  {
+    "name": "Fight scene @ 00:13:41.673",
+    "pos": 821.673,
+    "tags": ["favorite", "action"],
+    "version": 3
+  }
+]
+```
+
+**Portability:** Move the video and its `.bookmarks.json` file together and bookmarks continue to work.
+
+### Global bookmarks
+
+The global file (`~/.config/mpv/bookmarker.json`) is used for:
+* Streams and URLs (no local directory to save to)
+* Bookmarks explicitly saved to global with `G`
+* Universal bookmark collection across all videos
+
+Global bookmarks include the full file path:
+
+```json
+[
+  {
+    "name": "Stream highlight",
+    "pos": 3600.0,
+    "path": "https://example.com/stream.m3u8",
+    "tags": [],
+    "version": 3
+  }
+]
+```
 
 ## Usage
 
 #### When the Bookmarker menu is closed
 
-* *`B` or whichever key you configured in `input.conf`*: Pull up the Bookmarker menu
-* *`b` or whichever key you configured in `input.conf`*: Quickly add a new bookmark
-* *`ctrl+b` or whichever key you configured in `input.conf`*: Quickly load the latest bookmark
+* *`B`*: Pull up the Bookmarker menu
+* *`b`*: Quickly add a new bookmark (saves to per-file if available)
+* *`ctrl+b`*: Quickly load the latest bookmark
 
 #### When the Bookmarker menu is open
 
-* *`B` or whichever key you configured in `input.conf`*: Close the Bookmarker menu
-* `ESC`: Close the Bookmarker menu
-* `UP/DOWN`: Navigate through the bookmarks on the current page (Hold to quickly scroll)
-* `LEFT/RIGHT`: Navigate through pages of bookmarks (Hold to quickly scroll)
+* *`B`* or `ESC`: Close the Bookmarker menu
+* `UP/DOWN`: Navigate through bookmarks (hold to scroll)
+* `LEFT/RIGHT`: Navigate through pages (hold to scroll)
 * `ENTER`: Load the currently selected bookmark
 * `DELETE`: Delete the currently selected bookmark
-* `s`: Save a bookmark of the current media file and position
-* `shift+s`: Save a bookmark of the current media file and position (shows a text input, allowing you to type)
-* `p`: Replace the currently selected bookmark with the current media file and position
-* `r`: Rename the currently selected bookmark (shows a text input, allowing you to type)
-* `f`: Change the filepath of the currently selected bookmark (shows a text input, allowing you to type)
-* `m`: Move the currently selected bookmark
+* `s`: Save a bookmark of the current file and position
+* `shift+s`: Save a bookmark with a custom name (text input)
+* `p`: Replace the currently selected bookmark with current position
+* `r`: Rename the currently selected bookmark
+* `f`: Change the filepath of the currently selected bookmark
+* `m`: Move the currently selected bookmark in the list
+* `t`: Add or edit tags on the currently selected bookmark
+* `g`: Toggle scope view (file / global / both)
+* `G`: Save a bookmark to the global/universal store
 
-Replacing a bookmark is intended for when you have a bookmark for your current progress in a TV series. When you've finished a new episode, you can select this bookmark and press `p` to instantly rewrite that bookmark with your current progress, leaving the name and its position in the list of bookmarks intact.
-Changing the filepath of a bookmark is intended to quickly change a bookmark in case you moved the media file to a different folder, or perhaps the drive letter of your external drive changed.
+#### When allowing text input (Typer)
 
-#### When allowing text input
+* `ESC`: Cancel and return to menu
+* `ENTER`: Confirm input
+* `LEFT/RIGHT`: Move cursor (hold to scroll)
+* `BACKSPACE`: Remove character before cursor
+* `DELETE`: Remove character after cursor
+* Any text character: Type for input
 
-The Typer (as I named it) allows you to type text for various ends, like renaming a bookmark or changing its filepath.
+For bookmark names, `%t` expands to `hh:mm:ss.mmm` and `%p` expands to raw seconds.
 
-* `ESC`: Cancel text input and return to the Bookmarker menu
-* `ENTER`: Confirm text input and save/rename the bookmark
-* `LEFT/RIGHT`: Move the cursor through the text, allowing you to input text in different places (Hold to quickly scroll)
-* `BACKSPACE`: Remove the character preceding the cursor (Hold to rapidly remove multiple)
-* `DELETE`: Remove the character after the cursor (Hold to rapidly remove multiple)
-* `Any text character`: Type for the text input. Allows special characters, spaces, numbers. Does not allow letters with accents (Hold to rapidly add characters)
+#### When entering tags
 
-During text input for a bookmark's name, you can write `%t` or `%p` to input a timestamp in the name. (Note: This does not work for a bookmark's filepath.)
+Tags are entered as comma-separated text. For example: `favorite, action, rewatchable`
 
-* `%t` is a timestamp in the format of hh:mm:ss.mmm
-* `%p` is a timestamp in the format of S.mmm
-
-For example, `Awesome moment @ %t` will show up as `Awesome moment @ 00:13:41.673` in the menu
+Tags display inline in the bookmark list in green: `1: Fight scene [favorite, action]`
 
 #### When moving bookmarks
 
-* `ESC`: Cancel moving and return to the Bookmarker menu
-* `ENTER`: Confirm moving the bookmark
-* `m`: Confirm moving the bookmark
-* `s`: Save a bookmark of the current file and position
-* `UP/DOWN`: Navigate through the bookmarks on the current page (Hold to quickly scroll)
-* `LEFT/RIGHT`: Navigate through pages of bookmarks (Hold to quickly scroll)
+* `ESC`: Cancel moving
+* `ENTER` or `m`: Confirm move
+* `s`: Save a new bookmark
+* `UP/DOWN`: Navigate (hold to scroll)
+* `LEFT/RIGHT`: Navigate pages (hold to scroll)
 
-## Testing
+## Migration
 
-This has been tested on Windows. In theory, it should also work for Unix systems, but it hasn't been tested on those.
+### From v1.x
+
+Existing bookmarks in the global `bookmarker.json` file are automatically migrated to v3 format (adding the `tags` field). When you play a video that has matching global bookmarks, they are automatically copied to a per-file bookmark file alongside the video.
+
+### From mpv-bookmarker
+
+Bookmarks created with [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script) are automatically detected and converted on first load.
 
 ## Changelog
+
+#### Version 2.0
+
+* Per-file bookmarks: `{filename}.bookmarks.json` saved alongside video files
+* Tag support with comma-separated input and inline display
+* Scope toggle (file/global/both) with `g` key
+* Explicit global save with `G` key
+* Auto-load bookmarks on file open
+* Smart file search for moved files (global bookmarks)
+* Auto-migration of existing global bookmarks to per-file
+* Data model v3 with `tags` field
+* Bookmark replacement now preserves tags
 
 #### Version 1.3.1
 
@@ -120,36 +209,28 @@ This has been tested on Windows. In theory, it should also work for Unix systems
 
 #### Version 1.3.0
 
-* Added the ability to replace bookmarks with the currently playing file and position (See Usage for more info)
-* Bookmarks from [mpv-bookmarker](https://github.com/nimatrueway/mpv-bookmark-lua-script) can now be loaded and will be automatically converted
-* Certain keys are now repeated while holding the button, eliminating the need to constantly tap the same button
+* Added the ability to replace bookmarks with the currently playing file and position
+* Bookmarks from mpv-bookmarker can now be loaded and will be automatically converted
+* Certain keys are now repeated while holding the button
 * Added the option to automatically close the menu after replacing a bookmark
 * Added the option whether to ask for confirmation before replacing/deleting a bookmark
-* Added more error messages
-* Slightly changed up how forced controls are programmed and activated to accomodate the repeated keys
-* Slightly changed up how bookmarks are created in the code to accomodate replacing them
 
 #### Version 1.2.0
 
-* Added a cursor to the Typer, allowing you to insert text in other places than the end of the line
-* Added the ability to change the filepath of a bookmark, in case you moved files to a different folder, or your external drive is suddenly assigned a different drive letter
-* Changed the way filepaths are saved and loaded, to accomodate the ability to edit them
-* Introduced version numbers to the bookmarks for potential backward compatibility
-* Because of this, all older bookmarks should still be compatible with version 1.2.0
+* Added a cursor to the Typer
+* Added the ability to change the filepath of a bookmark
+* Changed the way filepaths are saved and loaded
+* Introduced version numbers to the bookmarks for backward compatibility
 * The default bookmark name now uses `media-title` instead of `filename`
-* Changed some of the messages and added a few more error messages
 
 #### Version 1.1.0
 
-* Added minor property expansion to the Typer
-* You can type `%t` or `%p` for the bookmark name and have it expand into the time or position respectively
-* Added checks for all faulty behavior that I could think of and added error messages for those situations
-* Cleaned up the code a bit
+* Added property expansion (`%t`, `%p`) to the Typer
+* Added checks and error messages for faulty behavior
 
 #### Version 1.0.2
 
 * Added keypad keys to the Typer
-* It's possible to commit moving files with the keypad enter key as well
 
 #### Version 1.0.1
 
